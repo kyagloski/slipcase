@@ -160,12 +160,14 @@ pub enum BackgroundStyle {
     Xbox,
     /// A pixel-art 2D sandbox world at sunset: rolling clouds, trees and grass in the wind, blowing leaves.
     Pixel,
+    /// A pixel-art cave: glowing crystals, flickering torches, a waterfall into a pool, dripping stalactites and bats.
+    Cave,
     /// A picture or animated GIF of your own (`background.custom_path`).
     Custom,
 }
 
 impl BackgroundStyle {
-    pub const ALL: [BackgroundStyle; 12] = [
+    pub const ALL: [BackgroundStyle; 13] = [
         BackgroundStyle::GameArt,
         BackgroundStyle::Aurora,
         BackgroundStyle::Waves,
@@ -177,6 +179,7 @@ impl BackgroundStyle {
         BackgroundStyle::Ps2,
         BackgroundStyle::Xbox,
         BackgroundStyle::Pixel,
+        BackgroundStyle::Cave,
         BackgroundStyle::Custom,
     ];
     /// Style number used by the background shader.
@@ -194,6 +197,7 @@ impl BackgroundStyle {
             BackgroundStyle::Ps2 => 7.0,
             BackgroundStyle::Xbox => 8.0,
             BackgroundStyle::Pixel => 9.0,
+            BackgroundStyle::Cave => 10.0,
             // Behind the picture (while it loads, or if it cannot be read): the solid colour.
             BackgroundStyle::Custom => 4.0,
         }
@@ -211,6 +215,7 @@ impl BackgroundStyle {
             BackgroundStyle::Ps2 => "PS2",
             BackgroundStyle::Xbox => "Xbox",
             BackgroundStyle::Pixel => "Pixel",
+            BackgroundStyle::Cave => "Cave",
             BackgroundStyle::Custom => "Custom image",
         }
     }

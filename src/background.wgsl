@@ -835,6 +835,385 @@ fn pixel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     return srgb_lin(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
+// Pixel art cave: the same chunky grid as `pixel`, underground. A dark back wall with glowing
+// crystal veins, far rocks with stalactites over a still pool fed by a waterfall, then the near
+// cave: rock with ore, stalactites and stalagmites, crystal clusters glowing (in the game's hue
+// when the colours follow the cover) and flickering torches, lighting the rock in bands. Water
+// drips from the stalactites, bats flit across, spores drift up and embers rise. Everything
+// scrolls at its own speed (and further as you browse). Colours here are sRGB, converted at the end.
+
+// Edges of the cave (base, amplitude, scale, seed for `px_ground`).
+const CV_NEAR_FLOOR = vec4<f32>(24.0, 10.0, 30.0, 51.0);
+const CV_NEAR_CEIL = vec4<f32>(16.0, 12.0, 28.0, 53.0);
+const CV_FAR_FLOOR = vec4<f32>(34.0, 22.0, 45.0, 43.0);
+const CV_FAR_CEIL = vec4<f32>(34.0, 18.0, 40.0, 41.0);
+// The pool's surface (pixel rows).
+const CV_WATER: f32 = 40.0;
+
+// A floor's height (dir 1: rows below it are rock) or a ceiling's lowest row (dir -1: rows from it up are rock).
+fn cv_edge(wx: f32, e: vec4<f32>, dir: f32) -> f32 {
+    let h = px_ground(wx, e.x, e.y, e.z, e.w);
+    return select(PX_ROWS - h, h, dir > 0.0);
+}
+
+// Stalactite / stalagmite of bucket `b` along an edge: (centre column, edge row, length); length 0: none.
+fn cv_spike(b: f32, e: vec4<f32>, dir: f32, spacing: f32, len: f32) -> vec3<f32> {
+    let hb = hash21(vec2<f32>(b, e.w + 40.0));
+    if (hb < 0.3) {
+        return vec3<f32>(0.0);
+    }
+    let cx = b * spacing + 1.0 + floor(fract(hb * 7.3) * (spacing - 2.0));
+    let l = floor(len * (0.35 + 0.65 * fract(hb * 5.1)));
+    return vec3<f32>(cx, cv_edge(cx, e, dir), l);
+}
+
+// The spikes along an edge at (wx, y): x = 1 inside, y = the side of the centre (-1, 0, 1), z = 0 at the base to 1 at the tip.
+fn cv_spikes(wx: f32, y: f32, e: vec4<f32>, dir: f32, spacing: f32, len: f32) -> vec3<f32> {
+    for (var j = -1; j <= 1; j++) {
+        let s = cv_spike(floor(wx / spacing) + f32(j), e, dir, spacing, len);
+        if (s.z <= 0.0) {
+            continue;
+        }
+        let d = select(y - s.y, s.y - 1.0 - y, dir < 0.0);
+        if (d < -2.0 || d >= s.z) {
+            continue;
+        }
+        let hw = floor((1.2 + s.z * 0.12) * (1.0 - max(d, 0.0) / s.z) + 0.5);
+        let dx = wx - s.x;
+        if (abs(dx) <= hw) {
+            return vec3<f32>(1.0, sign(dx), max(d, 0.0) / s.z);
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
+// Torch of bucket `b` on the near floor: (column, floor row, 1 if there is one, its hash).
+fn cv_torch(b: f32) -> vec4<f32> {
+    let hb = hash21(vec2<f32>(b, 61.0));
+    let tx = b * 70.0 + 12.0 + floor(fract(hb * 7.3) * 46.0);
+    return vec4<f32>(tx, cv_edge(tx, CV_NEAR_FLOOR, 1.0), select(0.0, 1.0, hb > 0.2), hb);
+}
+
+// Crystal cluster of bucket `b`, on the floor or the ceiling: (column, edge row, dir, hash; 0 if none).
+fn cv_cluster(b: f32) -> vec4<f32> {
+    let hb = hash21(vec2<f32>(b, 71.0));
+    let cx = b * 41.0 + 6.0 + floor(fract(hb * 5.3) * 29.0);
+    let up = fract(hb * 9.7) > 0.35;
+    let ey = select(cv_edge(cx, CV_NEAR_CEIL, -1.0), cv_edge(cx, CV_NEAR_FLOOR, 1.0), up);
+    return vec4<f32>(cx, ey, select(-1.0, 1.0, up), select(0.0, hb, hb > 0.3));
+}
+
+// Pixel-art light: in a few flat bands, not a smooth falloff.
+fn cv_band(v: f32) -> f32 {
+    return floor(clamp(v, 0.0, 1.2) * 4.0 + 0.5) / 4.0;
+}
+
+fn cave(uv: vec2<f32>, t: f32) -> vec3<f32> {
+    let cell = floor(vec2<f32>(uv.x * p.aspect, uv.y) * PX_ROWS);
+    let q = (cell + 0.5) / PX_ROWS;
+    let scroll = p.scroll * 8.0;
+    let y = cell.y;
+
+    // Following the cover: turn the crystals from cyan to the game's hue (by how colourful it is).
+    let game = max(p.color_b.rgb, vec3<f32>(0.0));
+    let cyan_h = atan2(1.7320508 * (0.85 - 1.0), 2.0 * 0.35 - 0.85 - 1.0);
+    let game_h = atan2(1.7320508 * (game.g - game.b), 2.0 * game.r - game.g - game.b);
+    let gm = max(max(game.r, game.g), max(game.b, 1e-4));
+    let gsat = (gm - min(min(game.r, game.g), game.b)) / gm;
+    let turn = (game_h - cyan_h) * clamp(p.pad1, 0.0, 1.0) * smoothstep(0.08, 0.3, gsat);
+    let gem = px_tint(vec3<f32>(0.35, 0.85, 1.0), turn);
+    let gem_hi = px_tint(vec3<f32>(0.8, 1.0, 1.0), turn);
+    let gem_dk = px_tint(vec3<f32>(0.1, 0.3, 0.55), turn);
+    let fire = vec3<f32>(1.0, 0.6, 0.25);
+
+    // The back wall: dark stone in flat shades, cracked, with tiny crystals twinkling in it.
+    let bx = cell.x + floor(t * 0.3 + scroll * 0.1);
+    let wn = floor(fbm(vec2<f32>(bx / 40.0, y / 30.0)) * 6.0) / 6.0;
+    var col = mix(vec3<f32>(0.03, 0.025, 0.06), vec3<f32>(0.1, 0.08, 0.15), wn);
+    if (abs(vnoise(vec2<f32>(bx / 14.0, y / 10.0)) - 0.5) < 0.025) {
+        col *= 0.55;
+    }
+    let tw = hash21(vec2<f32>(bx, y) + 0.37);
+    if (tw > 0.996) {
+        col = mix(col, gem_hi, 0.35 + 0.45 * smoothstep(0.3, 1.0, sin(t * 2.0 + tw * 900.0)));
+    }
+    // A soft glow deep in the cave, round the middle.
+    col += gem_dk * 0.18 * floor(exp(-pow((q.y - 0.5) * 3.0, 2.0)) * 4.0) / 4.0;
+
+    // Far rocks: a ceiling with stalactites and a floor with a pool between.
+    let fx = cell.x + floor(t * 0.9 + scroll * 0.3);
+    let far = mix(vec3<f32>(0.07, 0.06, 0.12), gem_dk, 0.22);
+    let ff = cv_edge(fx, CV_FAR_FLOOR, 1.0);
+    let fc = cv_edge(fx, CV_FAR_CEIL, -1.0);
+    let fsf = cv_spikes(fx, y, CV_FAR_FLOOR, 1.0, 11.0, 14.0);
+    let fsc = cv_spikes(fx, y, CV_FAR_CEIL, -1.0, 9.0, 24.0);
+    if (y < ff || y >= fc) {
+        col = far;
+        if (y == ff - 1.0 || y == fc) {
+            col = mix(far, gem, 0.22);
+        }
+    } else if (fsf.x > 0.0 || fsc.x > 0.0) {
+        let side = select(fsc.y, fsf.y, fsf.x > 0.0);
+        col = far * select(1.0, 0.75, side > 0.0);
+    }
+    // The pool, with ripples glinting on it.
+    if (y < CV_WATER && y >= ff) {
+        let dir = select(-1.0, 1.0, fract(y * 0.5) < 0.5);
+        col = mix(gem_dk * 0.35, vec3<f32>(0.02, 0.03, 0.08), clamp((CV_WATER - y) / 10.0, 0.0, 0.7));
+        if (vnoise(vec2<f32>(fx / 6.0 + t * 0.4 * dir, y)) > 0.74) {
+            col = mix(col, gem, 0.45);
+        }
+        if (y == CV_WATER - 1.0 && hash21(vec2<f32>(fx, floor(t * 3.0))) > 0.25) {
+            col = mix(col, gem_hi, 0.4);
+        }
+    }
+    // A waterfall from a crack in the far ceiling into the pool, foaming where it lands.
+    let m = fx - floor(fx / 240.0) * 240.0;
+    if (m >= 100.0 && m < 106.0 && y >= CV_WATER - 1.0 && y < fc) {
+        let s = fract((y + t * 30.0) / 6.0 + hash21(vec2<f32>(m, 4.0)) * 0.7);
+        var w = mix(gem_dk * 0.8 + 0.08, gem_hi * 0.85, step(0.55, s));
+        if (m == 100.0 || m == 105.0) {
+            w *= 0.7;
+        }
+        col = w;
+    } else if (m >= 96.0 && m < 110.0 && y < CV_WATER - 2.0 && y >= ff) {
+        col = mix(col, gem, 0.35 * step(0.5, hash21(vec2<f32>(m, y + floor(t * 6.0)))));
+    }
+    if (m >= 97.0 && m < 109.0 && y >= CV_WATER - 1.0 && y < CV_WATER + 2.0 && y < fc) {
+        if (hash21(vec2<f32>(m * 3.0 + y, floor(t * 8.0))) > 0.45) {
+            col = mix(col, vec3<f32>(0.9, 0.97, 1.0), 0.8);
+        }
+    }
+
+    // Rock pillars between, where stalactites met stalagmites: dark, wider at the ends, rimmed
+    // with the crystals' light on one side.
+    let mx = cell.x + floor(t * 1.8 + scroll * 0.7);
+    for (var j = -1; j <= 1; j++) {
+        let b = floor(mx / 110.0) + f32(j);
+        let hb = hash21(vec2<f32>(b, 87.0));
+        if (hb < 0.35) {
+            continue;
+        }
+        let cx = b * 110.0 + 20.0 + floor(fract(hb * 6.1) * 70.0);
+        let end = pow(abs(q.y - 0.5) * 2.0, 3.0);
+        let hw = floor(4.0 + fract(hb * 3.3) * 5.0 + 14.0 * end + vnoise(vec2<f32>(y / 5.0, b)) * 3.0);
+        let dx = mx - cx;
+        if (abs(dx) <= hw) {
+            var c = mix(vec3<f32>(0.11, 0.1, 0.17), gem_dk, 0.2);
+            if (dx == -hw) {
+                c = mix(c, gem, 0.3);
+            } else if (dx > hw - 2.0) {
+                c *= 0.7;
+            } else if (hash21(floor(vec2<f32>(mx, y) / 3.0) + b) > 0.85) {
+                c *= 0.85;
+            }
+            col = c;
+        }
+    }
+
+    // The near cave, lit by torches and crystals.
+    let gx = cell.x + floor(t * 3.0 + scroll * 1.5);
+    let ef = cv_edge(gx, CV_NEAR_FLOOR, 1.0);
+    let ec = cv_edge(gx, CV_NEAR_CEIL, -1.0);
+    var warm = 0.0;
+    var cool = 0.0;
+    for (var j = -1; j <= 1; j++) {
+        let tt = cv_torch(floor(gx / 70.0) + f32(j));
+        if (tt.z > 0.0) {
+            let fl = 0.9 + 0.07 * sin(t * 13.0 + tt.w * 20.0) + 0.05 * sin(t * 29.0 + tt.w * 7.0);
+            let d = length(vec2<f32>(gx, y) - vec2<f32>(tt.x, tt.y + 7.0));
+            warm += pow(max(0.0, 1.0 - d / (62.0 * fl)), 1.5) * fl;
+        }
+        let cc = cv_cluster(floor(gx / 41.0) + f32(j));
+        if (cc.w > 0.0) {
+            let d = length(vec2<f32>(gx, y) - vec2<f32>(cc.x, cc.y + cc.z * 4.0));
+            cool += pow(max(0.0, 1.0 - d / 34.0), 2.0) * (0.65 + 0.35 * sin(t * 1.3 + cc.w * 10.0));
+        }
+    }
+    let light = vec3<f32>(0.2, 0.19, 0.27) + fire * cv_band(warm) + gem * cv_band(cool) * 0.8;
+
+    let rock = y < ef || y >= ec;
+    let sf = cv_spikes(gx, y, CV_NEAR_FLOOR, 1.0, 15.0, 18.0);
+    let sc = cv_spikes(gx, y, CV_NEAR_CEIL, -1.0, 12.0, 34.0);
+    if (rock || sf.x > 0.0 || sc.x > 0.0) {
+        let tile = floor(vec2<f32>(gx, y) / 4.0);
+        let n = hash21(tile);
+        let speck = hash21(vec2<f32>(gx, y) * 1.3);
+        var c = vec3<f32>(0.32, 0.29, 0.36) * (0.85 + 0.25 * n);
+        if (speck > 0.92) {
+            c *= 0.78;
+        }
+        if ((fract(gx / 4.0) < 0.25 || fract(y / 4.0) < 0.25) && n > 0.5) {
+            c *= 0.88;
+        }
+        var glow = vec3<f32>(0.0);
+        if (rock) {
+            let depth = select(y - ec + 1.0, ef - y, y < ef);
+            if (depth <= 1.0) {
+                c = select(vec3<f32>(0.26, 0.24, 0.3), vec3<f32>(0.48, 0.45, 0.52), y < ef);
+                // Moss on the floor here and there.
+                if (y < ef && vnoise(vec2<f32>(gx / 8.0, 17.0)) > 0.62) {
+                    c = vec3<f32>(0.25, 0.48, 0.36);
+                }
+            } else if (depth > 3.0 && n > 0.965 && speck > 0.35) {
+                c = select(vec3<f32>(0.95, 0.75, 0.25), vec3<f32>(0.75, 0.55, 0.2), speck > 0.7);
+            } else if (depth > 3.0 && n < 0.03 && speck > 0.35) {
+                glow = mix(gem_dk, gem_hi, step(0.75, speck)) * mix(1.0, 0.45, smoothstep(4.0, 24.0, depth))
+                    * (0.7 + 0.3 * step(0.97, hash21(vec2<f32>(gx, y + floor(t * 4.0)))));
+            }
+            c *= mix(1.0, 0.35, smoothstep(2.0, 24.0, depth));
+        } else {
+            let sp = select(sc, sf, sf.x > 0.0);
+            c *= select(1.0, 0.72, sp.y > 0.0) * (1.0 + 0.15 * sp.z);
+        }
+        col = select(c * light, glow, glow.x + glow.y + glow.z > 0.0);
+    }
+
+    // Glowing mushrooms on the floor: pale stems, caps in the crystals' colour.
+    for (var k = -1; k <= 1; k++) {
+        let src = gx + f32(k);
+        if (hash21(vec2<f32>(src, 83.0)) < 0.03) {
+            let sg = cv_edge(src, CV_NEAR_FLOOR, 1.0);
+            let tall = 1.0 + floor(hash21(vec2<f32>(src, 84.0)) * 2.0);
+            if (k == 0 && y >= sg && y < sg + tall) {
+                col = vec3<f32>(0.85, 0.83, 0.78) * light;
+            } else if (y == sg + tall) {
+                col = mix(gem, gem_hi, select(0.0, 0.6, k == 0)) * (0.85 + 0.15 * sin(t * 2.0 + src));
+            }
+        }
+    }
+
+    // Crystal clusters: three shards leaning out from the rock, glinting now and then.
+    for (var j = -1; j <= 1; j++) {
+        let cc = cv_cluster(floor(gx / 41.0) + f32(j));
+        if (cc.w <= 0.0) {
+            continue;
+        }
+        let d = select(cc.y - 1.0 - y, y - cc.y, cc.z > 0.0);
+        if (d < -1.0 || d > 18.0) {
+            continue;
+        }
+        for (var s = -1; s <= 1; s++) {
+            let fs = f32(s);
+            let len = 5.0 + floor(fract(cc.w * (3.0 + fs * 1.7)) * 6.0) + select(0.0, 6.0, s == 0);
+            let bxs = cc.x + fs * 3.0;
+            let dx = gx - bxs - floor(fs * 0.4 * max(d, 0.0) + 0.5);
+            // Two columns wide (three for the middle one), coming to a point.
+            let hw = select(1.0, 1.5, s == 0) * select(1.0, 0.5, d >= len - 2.0);
+            if (d >= -1.0 && d < len && abs(dx) <= hw && (hw >= 1.0 || dx <= 0.0)) {
+                var c = gem;
+                if (d >= len - 2.0 || dx < 0.0) {
+                    c = gem_hi;
+                } else if (dx > 0.0) {
+                    c = gem_dk * 1.3;
+                }
+                if (hash21(vec2<f32>(gx * 7.0 + y, floor(t * 3.0 + cc.w * 5.0))) > 0.96) {
+                    c = vec3<f32>(1.0);
+                }
+                col = c;
+            }
+        }
+    }
+
+    // Torches: a post with a flickering flame, embers rising off it.
+    for (var j = -1; j <= 1; j++) {
+        let tt = cv_torch(floor(gx / 70.0) + f32(j));
+        if (tt.z <= 0.0) {
+            continue;
+        }
+        if (gx == tt.x && y >= tt.y && y < tt.y + 5.0) {
+            col = select(vec3<f32>(0.45, 0.3, 0.16), vec3<f32>(0.3, 0.3, 0.33), y == tt.y + 4.0) * light;
+        }
+        let r = y - tt.y - 5.0;
+        let fr = floor(t * 10.0 + tt.w * 7.0);
+        let wob = floor(hash21(vec2<f32>(fr, tt.w * 13.0)) * 3.0) - 1.0;
+        let tall = 3.0 + step(0.5, hash21(vec2<f32>(fr, tt.w * 29.0)));
+        let dx = gx - tt.x - select(0.0, wob, r >= 2.0);
+        if (r >= 0.0 && r < tall && abs(dx) <= select(0.0, 1.0, r < 2.0)) {
+            var c = vec3<f32>(1.0, 0.55, 0.15);
+            if (r == 0.0 && dx == 0.0) {
+                c = vec3<f32>(1.0, 0.97, 0.75);
+            } else if (dx == 0.0 && r < 2.0) {
+                c = vec3<f32>(1.0, 0.85, 0.35);
+            } else if (r == tall - 1.0) {
+                c = vec3<f32>(0.9, 0.3, 0.1);
+            }
+            col = c;
+        }
+        for (var e = 0; e < 4; e++) {
+            let he = hash21(vec2<f32>(f32(e), tt.w * 31.0));
+            let ph = fract(t * (0.3 + 0.2 * he) + he);
+            let ex = tt.x + floor(sin(t * 2.0 + f32(e) * 2.0) * 3.0 * ph + 0.5);
+            let ey = tt.y + 8.0 + floor(ph * 30.0);
+            if (gx == ex && y == ey) {
+                col = mix(col, vec3<f32>(1.0, 0.6, 0.2), 1.0 - ph);
+            }
+        }
+    }
+
+    // Water dripping off the stalactites, splashing on the floor.
+    for (var j = -1; j <= 1; j++) {
+        let b = floor(gx / 12.0) + f32(j);
+        let st = cv_spike(b, CV_NEAR_CEIL, -1.0, 12.0, 34.0);
+        let hd = hash21(vec2<f32>(b, 77.0));
+        if (st.z <= 0.0 || hd < 0.45) {
+            continue;
+        }
+        let tip = st.y - st.z;
+        let fy = cv_edge(st.x, CV_NEAR_FLOOR, 1.0);
+        let ph = fract(t * (0.25 + 0.15 * hd) + hd * 7.0);
+        let drop = mix(gem_hi, vec3<f32>(1.0), 0.4);
+        if (ph < 0.4) {
+            if (ph > 0.2 && gx == st.x && y == tip - 1.0) {
+                col = mix(col, drop, 0.8);
+            }
+        } else if (ph < 0.85) {
+            let f = (ph - 0.4) / 0.45;
+            if (gx == st.x && y == floor(tip - 1.0 - f * f * (tip - 1.0 - fy))) {
+                col = drop;
+            }
+        } else {
+            let a = abs(gx - st.x);
+            let up = select(0.0, 1.0, ph < 0.93);
+            if ((a == 1.0 && y == fy + up) || (a == 2.0 && y == fy + 1.0 - up)) {
+                col = mix(col, drop, 0.8);
+            }
+        }
+    }
+
+    // Bats flitting across the cave, both ways.
+    for (var b = 0; b < 5; b++) {
+        let fb = f32(b);
+        let hk = hash21(vec2<f32>(fb, 91.0));
+        let prog = fract(t * (0.02 + 0.02 * fract(hk * 3.1)) + hk);
+        let bxp = select(1.0 - prog, prog, hk > 0.5) * (p.aspect + 0.3) - 0.15;
+        let byp = 0.52 + 0.3 * fract(hk * 5.7) + 0.04 * sin(t * 1.7 + fb * 2.0) + 0.015 * sin(t * 5.3 + fb);
+        let rel = cell - floor(vec2<f32>(bxp, byp) * PX_ROWS);
+        let ax = abs(rel.x);
+        let up = fract(t * 6.0 + hk) < 0.5;
+        let wing = select(-floor(ax / 2.0), floor((ax + 1.0) / 2.0), up);
+        if ((ax == 0.0 && (rel.y == 0.0 || rel.y == -1.0)) || (ax >= 1.0 && ax <= 3.0 && rel.y == wing) || (ax == 1.0 && rel.y == 1.0 && !up)) {
+            col = vec3<f32>(0.07, 0.05, 0.1);
+        }
+    }
+
+    // Glowing spores drifting up and pulsing.
+    for (var f = 0; f < 24; f++) {
+        let fk = f32(f);
+        let hk = hash21(vec2<f32>(fk, 97.0));
+        let fx2 = fract(hk * 3.7 + t * 0.004) * p.aspect + 0.03 * sin(t * 0.7 + fk * 2.0);
+        let fy2 = fract(t * (0.01 + 0.015 * fract(hk * 9.1)) + hk * 5.3) * 1.1 - 0.05;
+        let rel = abs(cell - floor(vec2<f32>(fx2, fy2) * PX_ROWS));
+        let pulse = 0.4 + 0.6 * smoothstep(-0.2, 1.0, sin(t * 1.8 + fk * 3.0));
+        if (rel.x + rel.y < 0.5) {
+            col = mix(col, gem_hi, pulse);
+        } else if (rel.x + rel.y < 1.5 && hk > 0.6) {
+            col = mix(col, gem, pulse * 0.3);
+        }
+    }
+    return srgb_lin(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
@@ -852,6 +1231,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         col = ps2(uv, p.pad0);
     } else if (style == 9) {
         col = pixel(uv, p.time * p.speed * 0.75);
+    } else if (style == 10) {
+        col = cave(uv, p.time * p.speed * 0.75);
     } else if (style == 8) {
         col = xbox(uv, p.time * p.speed * 0.6);
     } else if (style == 6) {

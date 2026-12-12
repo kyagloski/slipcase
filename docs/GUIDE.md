@@ -258,7 +258,7 @@ dark green with faint smoke, glowing waves and a soft glow, under a dense, brigh
 pulsing green blob in the middle inside a large sphere of hexagon lattice (turned to the game's colour when
 `background.adaptive` is on). Both keep their console's colours. `custom` shows a picture or animated GIF of your own over the whole screen (Settings > Background > Choose a
 background picture or GIF..., or `background.custom_path`), for example a capture of a console's real menu. `galactic` is the cosmic web: undulating filaments between dark voids, crowded with stars, with bright clusters
-where they meet. `aurora` is tall curtains of northern lights with drifting rays over a dark ridge. All of
+where they meet. `cave` is a pixel-art cave: glowing crystal clusters (in the game's hue when `background.adaptive` is on), flickering torches lighting the rock in bands, rock pillars, a waterfall into an underground pool, water dripping off the stalactites, bats and drifting spores. `aurora` is tall curtains of northern lights with drifting rays over a dark ridge. All of
 them take the selected game's colours when `background.adaptive` is on. With it off they use your own three colours
 (`background.color_a` dark, `color_b` main, `color_c` accent), set in Settings > Background with a colour picker
 (drag in the square for saturation / brightness and along the bar for hue, or click a preset; the background
