@@ -220,7 +220,7 @@ far out the selection stands; `visible` = games along the shelf).
 `pile` is the same idea as a loose pile seen from above. Both pack items by their real thickness.
 
 Item styles (`display.item_style`): `case`, `disc`, `case_disc`, `flat`.
-Each console's banner (lettering in its colours) runs across the top of the cover and spine (`display.platform_banners`). Cases are built like the real thing for each console: two halves that meet at a seam along the edges, a
+Each console's banner (lettering in its colours) runs across the top of the cover and spine when Console banners is on (`display.platform_banners`, off by default). Cases are built like the real thing for each console: two halves that meet at a seam along the edges, a
 rounded spine and a thumb groove in the opening edge. The plastic matches the console (translucent blue PS4/PS5,
 green Xbox 360/One, clear PS3/PSP, red Switch, white Wii/3DS, black PS2/GameCube/original Xbox). PS1, Saturn
 and Dreamcast games come in CD jewel cases (clear lid, coloured tray); NES, SNES, N64 and Game Boy games in

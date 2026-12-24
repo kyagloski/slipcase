@@ -710,6 +710,12 @@ pub fn scan_game_dir(dir: &Path) -> Vec<Game> {
 
 const STEAM_ID_BASE: u64 = 76561197960265728;
 
+/// The line of `loginusers.vdf` that marks the account last signed in ("MostRecent" in older
+/// Steam clients, "AutoLogin" in newer ones).
+fn is_last_login(line: &str) -> bool {
+    vdf_pairs(line).first().is_some_and(|(k, v)| (k.eq_ignore_ascii_case("MostRecent") || k.eq_ignore_ascii_case("AutoLogin")) && v == "1")
+}
+
 /// Every Steam account that has signed in here (64-bit ids), most recent first.
 fn steam_accounts() -> Vec<u64> {
     let mut out: Vec<(u64, bool)> = Vec::new();
@@ -723,7 +729,7 @@ fn steam_accounts() -> Vec<u64> {
                 if let Some(id) = current {
                     out.push((id, false));
                 }
-            } else if let (Some(id), true) = (current, line.contains("\"MostRecent\"") && line.contains("\"1\"")) {
+            } else if let (Some(id), true) = (current, is_last_login(line)) {
                 if let Some(e) = out.iter_mut().find(|e| e.0 == id) {
                     e.1 = true;
                 }
@@ -796,7 +802,23 @@ fn steam_played_local(ids: &[u64]) -> Vec<(u32, String)> {
     if appids.is_empty() {
         return vec![];
     }
-    let info = steam_roots().into_iter().find_map(|r| std::fs::read(r.join("appcache/appinfo.vdf")).ok()).map(|b| appinfo_names(&b)).unwrap_or_default();
+    let mut info = std::collections::HashMap::new();
+    for root in steam_roots() {
+        let cache = root.join("appcache");
+        // One file in older Steam clients, a folder of 256 in newer ones (which win: an old
+        // file left behind is out of date).
+        if let Ok(b) = std::fs::read(cache.join("appinfo.vdf")) {
+            info.extend(appinfo_names(&b));
+        }
+        for f in std::fs::read_dir(cache.join("appinfo")).into_iter().flatten().flatten() {
+            if let Ok(b) = std::fs::read(f.path()) {
+                info.extend(appinfo_shard_names(&b));
+            }
+        }
+    }
+    if info.is_empty() {
+        eprintln!("[slipcase] Steam owned games: could not read the names in Steam's app cache");
+    }
     appids
         .into_iter()
         .filter_map(|a| {
@@ -834,6 +856,51 @@ fn localconfig_apps(text: &str) -> Vec<u32> {
     out
 }
 
+/// Names and types of the apps in one `appinfo/appinfo_XX.vdf` (version 42), all little endian:
+/// a 44-byte header (magic, universe, file number, file count, apps, index bytes, strings,
+/// string bytes, data bytes, ...), an index entry per app (app id, data offset, data size,
+/// length of the rest of the entry, ...), the key names, then for each app a SHA-1 and its
+/// binary KeyValues.
+fn appinfo_shard_names(b: &[u8]) -> std::collections::HashMap<u32, (String, String)> {
+    const HEADER: usize = 44;
+    const SHA1: usize = 20;
+    let mut out = std::collections::HashMap::new();
+    let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
+    if u32_at(0) != Some(0x0756442A) {
+        return out;
+    }
+    let (Some(count), Some(index_len), Some(strings_len)) = (u32_at(16), u32_at(20), u32_at(28)) else { return out };
+    let data = HEADER + index_len + strings_len;
+    let Some(table) = b.get(HEADER + index_len..data) else { return out };
+    let strings: Vec<String> = table.split(|&c| c == 0).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    let mut e = HEADER;
+    for _ in 0..count {
+        let (Some(appid), Some(off), Some(size), Some(rest)) = (u32_at(e), u32_at(e + 4), u32_at(e + 8), u32_at(e + 12)) else { break };
+        e += 16 + rest;
+        let Some(kv) = b.get(data + off + SHA1..data + off + size) else { continue };
+        if let Some(app) = app_name_kind(kv, &strings, true) {
+            out.insert(appid as u32, app);
+        }
+    }
+    out
+}
+
+/// The name and type in an app's binary KeyValues (`appinfo/common`).
+fn app_name_kind(kv: &[u8], strings: &[String], indexed: bool) -> Option<(String, String)> {
+    let mut name = String::new();
+    let mut kind = String::new();
+    kv_walk(kv, strings, indexed, &mut Vec::new(), &mut |p, k, v| {
+        if p.len() == 2 && p[1] == "common" {
+            if k == "name" {
+                name = v.to_string();
+            } else if k == "type" {
+                kind = v.to_string();
+            }
+        }
+    });
+    (!name.is_empty()).then_some((name, kind))
+}
+
 /// Names and types of the apps in Steam's binary `appinfo.vdf` (versions 27 to 29).
 pub fn appinfo_names(b: &[u8]) -> std::collections::HashMap<u32, (String, String)> {
     let mut out = std::collections::HashMap::new();
@@ -869,20 +936,8 @@ pub fn appinfo_names(b: &[u8]) -> std::collections::HashMap<u32, (String, String
         let start = pos + 8;
         let end = (start + size as usize).min(b.len());
         if let Some(kv) = b.get(start + head..end) {
-            let mut name = String::new();
-            let mut kind = String::new();
-            let mut path: Vec<String> = Vec::new();
-            kv_walk(kv, &strings, version >= 29, &mut path, &mut |p, k, v| {
-                if p.len() == 2 && p[1] == "common" {
-                    if k == "name" {
-                        name = v.to_string();
-                    } else if k == "type" {
-                        kind = v.to_string();
-                    }
-                }
-            });
-            if !name.is_empty() {
-                out.insert(appid, (name, kind));
+            if let Some(app) = app_name_kind(kv, &strings, version >= 29) {
+                out.insert(appid, app);
             }
         }
         pos = end;
@@ -971,6 +1026,53 @@ pub fn scan_heroic_owned(installed: &HashSet<String>) -> Vec<Game> {
 #[cfg(test)]
 mod owned_tests {
     use super::*;
+
+    #[test]
+    fn reads_split_appinfo() {
+        let strings = b"appinfo\0common\0name\0type\0";
+        let app = |name: &str, kind: &str| {
+            let mut kv = vec![0xAB; 20];
+            kv.extend([0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+            for (key, v) in [(2u8, name), (3, kind)] {
+                kv.extend([1, key, 0, 0, 0]);
+                kv.extend(v.as_bytes());
+                kv.push(0);
+            }
+            kv.extend([8, 8, 8]);
+            kv
+        };
+        let apps = [(620u32, app("Portal 2", "Game")), (7, app("Some Tool", "Tool"))];
+        let mut b = Vec::new();
+        let data_len: usize = apps.iter().map(|a| a.1.len()).sum();
+        for n in [0x0756442A, 1, 0, 256, 2, 168, 4, strings.len() as u32, data_len as u32, 0, 0] {
+            b.extend(u32::to_le_bytes(n));
+        }
+        let mut off = 0;
+        // Entries are not all the same length.
+        for ((id, kv), rest) in apps.iter().zip([72u32, 64]) {
+            for n in [*id, off, kv.len() as u32, rest] {
+                b.extend(n.to_le_bytes());
+            }
+            b.extend(vec![0; rest as usize]);
+            off += kv.len() as u32;
+        }
+        b.extend(strings);
+        apps.iter().for_each(|a| b.extend(&a.1));
+        let names = appinfo_shard_names(&b);
+        assert_eq!(names[&620], ("Portal 2".to_string(), "Game".to_string()));
+        assert_eq!(names[&7], ("Some Tool".to_string(), "Tool".to_string()));
+        // Cut short anywhere: fewer apps, no panic.
+        for n in 0..b.len() {
+            appinfo_shard_names(&b[..n]);
+        }
+    }
+
+    #[test]
+    fn last_login_in_old_and_new_steam() {
+        assert!(is_last_login("\t\t\"MostRecent\"\t\t\"1\""));
+        assert!(is_last_login("\t\t\"AutoLogin\"\t\t\"1\""));
+        assert!(!is_last_login("\t\t\"AutoLogin\"\t\t\"0\""));
+    }
 
     /// Reads this computer's Steam files (read only); run with `--ignored --nocapture`.
     #[test]

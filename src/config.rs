@@ -419,7 +419,7 @@ impl Default for Display {
             disc_rainbow: 1.0,
             mouse_sensitivity: 1.0,
             spine_style: "auto".into(),
-            platform_banners: true,
+            platform_banners: false,
             open_case_size: 0.66,
             rainbow_cases: false,
             highlight: "outline".into(),
